@@ -87,7 +87,14 @@
       <p v-for="cam in cameraList" :key="cam.key">
         <span v-if="cam.hkConnected" class="ok">✓ Apple Home<template v-if="cameraList.length > 1"> ({{ cam.name }})</template>: 登録済み</span>
         <span v-else class="muted">— Apple Home<template v-if="cameraList.length > 1"> ({{ cam.name }})</template>: 未登録</span>
+        <template v-if="cam.missing">
+          <br><span class="warn">⚠ 親機の機器一覧にありません（電源オフ・圏外、または登録解除）</span>
+          <button v-if="cam.removable" class="small" :disabled="removing === cam.key" @click="removeDevice(cam)">
+            {{ removing === cam.key ? '削除中…' : '削除' }}
+          </button>
+        </template>
       </p>
+      <p v-if="removeError" class="fail">✗ {{ removeError }}</p>
       <p class="muted file-chips">
         <template v-for="(ok, name) in state.files" :key="name">
           <span :class="ok ? 'ok' : 'muted'">{{ ok ? '✓ ' : '— ' }}</span>
@@ -145,6 +152,30 @@ const cameraList = computed(() => (state.accessories && state.accessories.length
   ? state.accessories
   : [{ key: 'door0', name: state.accessoryName, hkConnected: state.hkConnected, setupUri: state.setupUri, setupQrSvg: state.setupQrSvg }]);
 const unregisteredCams = computed(() => (state.paired ? cameraList.value.filter(c => !c.hkConnected && c.setupUri) : []));
+
+// Remove a device the base no longer reports. Only offered for missing ones;
+// a camera that is merely powered off comes back by itself, so confirm.
+const removing = ref('');
+const removeError = ref('');
+async function removeDevice(cam) {
+  if (!confirm(`${cam.name} を削除しますか？\n\n電源を切っているだけなら削除は不要です（電源を入れると自動で戻ります）。\n削除後はホームアプリからもアクセサリを削除してください。`)) return;
+  removing.value = cam.key;
+  removeError.value = '';
+  try {
+    const r = await fetch('/api/devices/remove', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key: cam.key }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) removeError.value = j.error || `HTTP ${r.status}`;
+    await refresh();
+  } catch (e) {
+    removeError.value = e.message || String(e);
+  } finally {
+    removing.value = '';
+  }
+}
 
 async function refresh() {
   try {
@@ -354,6 +385,8 @@ main {
 .ok { color: #090; }
 .fail { color: #c00; }
 .muted { color: #777; }
+.warn { color: #b26a00; font-size: 13px; }
+button.small { margin-left: 8px; padding: 2px 10px; font-size: 12px; }
 
 code {
   background: #f0f0f0;

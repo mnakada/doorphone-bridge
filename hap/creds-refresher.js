@@ -32,13 +32,15 @@ class CredsRefresher extends EventEmitter {
     this.appId = appId;
     this.client = null;
     this.refreshTimer = null;
-    // Base-station revocation detection: if we publish GET_SIGNALING_CHANNEL
-    // and the base doesn't reply within pendingTimeoutMs, that's a "stale"
-    // request. staleThreshold consecutive stales → emit 'revoked' (the base
-    // has forgotten us; our cert is effectively dead).
+    // A GET_SIGNALING_CHANNEL the base doesn't answer within pendingTimeoutMs
+    // is "stale". Silence is NOT treated as an unpair: the base also goes
+    // quiet for minutes when it is busy or offline (seen 2026-11-29, ~6 min,
+    // with the pairing still valid). Only an explicit NOT_REGISTERED revokes;
+    // on silence we keep asking, backing off up to staleMaxBackoffMs.
     this.pendingTimeoutMs = 120_000;
-    this.staleThreshold = 3;
+    this.staleMaxBackoffMs = 10 * 60_000;
     this.staleCount = 0;
+    this.staleRetryTimer = null;
     this.pendingTimer = null;
     this.stopped = false;
     this.revoked = false;
@@ -58,6 +60,7 @@ class CredsRefresher extends EventEmitter {
   checkNow() {
     if (this.stopped || this.revoked || !this._ctx || !this.client?.connected) return;
     if (this.pendingTimer) return; // a request is already in flight
+    if (this.staleRetryTimer) return; // base silent: _onStale paces the retries
     if (Date.now() - this._lastRequestAt < this.minCheckGapMs) return;
     this._requestCreds(this._ctx.unit, this._ctx.clientId, this._ctx.topic, { quiet: true });
   }
@@ -150,13 +153,20 @@ class CredsRefresher extends EventEmitter {
   _onStale(unit, clientId, topic) {
     this.pendingTimer = null;
     this.staleCount++;
-    this.emit('log', `GET_SIGNALING_CHANNEL unanswered after ${this.pendingTimeoutMs / 1000}s (${this.staleCount}/${this.staleThreshold})`);
-    if (this.staleCount >= this.staleThreshold) {
-      this._revoke('base station no longer answers — likely revoked');
-      return;
+    if (this.stopped) return;
+    // 1st retry right away, then 1, 2, 4, 8, 10, 10 … minutes apart.
+    const backoff = this.staleCount === 1 ? 0
+      : Math.min(this.staleMaxBackoffMs, 60_000 * 2 ** (this.staleCount - 2));
+    if (this.staleCount <= 3 || this.staleCount % 6 === 0) {
+      this.emit('log', `GET_SIGNALING_CHANNEL unanswered (${this.staleCount} in a row) — ` +
+        `base not answering, retrying${backoff ? ` in ${Math.round(backoff / 60_000)} min` : ''}`);
     }
-    if (this.stopped || !this.client?.connected) return;
-    this._requestCreds(unit, clientId, topic);
+    this.staleRetryTimer = setTimeout(() => {
+      this.staleRetryTimer = null;
+      if (this.stopped || this.revoked || !this.client?.connected) return;
+      this._requestCreds(unit, clientId, topic);
+    }, backoff);
+    this.staleRetryTimer.unref?.();
   }
 
   _onMessage(text, clientId) {
@@ -179,6 +189,10 @@ class CredsRefresher extends EventEmitter {
       return;
     }
     this._clearPendingTimer();
+    if (this.staleCount > 0) {
+      this.emit('log', `base answering again (after ${this.staleCount} unanswered request(s))`);
+      if (this.staleRetryTimer) { clearTimeout(this.staleRetryTimer); this.staleRetryTimer = null; }
+    }
     this.staleCount = 0;
     try {
       fs.writeFileSync(this.credsPath, JSON.stringify(payload, null, 2), { mode: 0o640 });
@@ -222,6 +236,7 @@ class CredsRefresher extends EventEmitter {
     this.stopped = true;
     if (this.checkTimer) { clearInterval(this.checkTimer); this.checkTimer = null; }
     if (this.refreshTimer) clearTimeout(this.refreshTimer);
+    if (this.staleRetryTimer) { clearTimeout(this.staleRetryTimer); this.staleRetryTimer = null; }
     this._clearPendingTimer();
     try { this.client?.end(true); } catch (_) {}
     this.client = null;

@@ -513,7 +513,7 @@ AWS IoT Core の MQTT 経由で親機に定期的に発行してもらいます�
     <text class="s" x="265" y="301" text-anchor="middle">kvs_creds.json に保存（有効期限 約 10 分）</text>
     <text class="s" x="265" y="317" text-anchor="middle">期限 2 分前と 60 秒ごとに再要求</text>
     <rect class="note" x="50" y="339" width="430" height="40" rx="4"/>
-    <text class="s" x="265" y="353" text-anchor="middle">{error: NOT_REGISTERED} や 3 回連続の無応答 →</text>
+    <text class="s" x="265" y="353" text-anchor="middle">{error: NOT_REGISTERED} が返ったら →</text>
     <text class="s" x="265" y="369" text-anchor="middle">親機側で登録解除されたと判断し証明書を退避</text>
   </svg>
   <figcaption>図 2. クレデンシャル更新。親機とブリッジは同じ MQTT トピックを購読していて、宛先（<code>to</code>）で自分宛てか判断します。</figcaption>
@@ -528,11 +528,11 @@ AWS IoT Core の MQTT 経由で親機に定期的に発行してもらいます�
 </ul>
 
 <h3>登録解除の検出</h3>
-<p>親機側でスマホ登録を解除しても通知は来ません。そのため次のどちらかで判断し、<code>revoked</code> イベントを出します。</p>
-<ul>
-  <li>応答の <code>payload</code> が <code>{error: "NOT_REGISTERED"}</code> だった。</li>
-  <li>要求への応答が 120 秒ずつ 3 回続けて無かった。</li>
-</ul>
+<p>親機側でスマホ登録を解除しても通知は来ません。60 秒ごとの要求に対して応答の <code>payload</code> が
+<code>{error: "NOT_REGISTERED"}</code> だったときだけ、<code>revoked</code> イベントを出します。</p>
+<p>応答が無いだけでは解除とみなしません。親機は登録が有効なままでも数分間応答しないことがあります（2026-11-29 に約 6 分間を確認）。
+120 秒待っても応答が無ければ、すぐに 1 回、その後は 1・2・4・8 分と間隔を延ばして（最大 10 分）要求を続け、
+応答が戻ったら <code>base answering again</code> をログに出して通常に戻ります。</p>
 <p><code>accessory.js</code> は <code>revoked</code> を受けると証明書・秘密鍵・<code>kvs_creds.json</code> を <code>*.revoked.&lt;日時&gt;</code> にリネームし、
 Web UI を「未ペアリング」表示に戻します。Web UI を開いたときにも <code>checkNow()</code> で即座に確認します。</p>
 
@@ -750,7 +750,10 @@ a2 06 &lt;len&gt;      field 100 = request_connect
 camera.cameras = [{enable: true, name: "カメラ1"}, {}, {}, {}]
 → door0（DEVICE_DOOR, 0）, camera0（DEVICE_CAMERA, 0）</code></pre>
 <p>一覧は <code>devices.json</code> にキャッシュします。起動時はまずキャッシュで公開し、親機から取り直して新しい機器があれば追加します。
-取得に失敗したら 5 分ごとに再試行します。</p>
+取り直しは起動時と、その後 1 時間ごとに行います（失敗したら 5 分後に再試行）。親機に機器を追加しても再起動は不要です。</p>
+<p>電源を切った増設カメラも、<code>Request_GetState</code> では未登録と同じ空の枠（<code>{}</code>）になります。区別できないので、
+一覧から消えた機器も公開を続け、Web UI の「状態」タブで「親機の機器一覧にありません」と表示します。
+本当に登録をやめた機器は、そこにある「削除」ボタンで外します（<code>POST /api/devices/remove</code>。HomeKit のペアリング情報も消します）。</p>
 
 <h3>HAP 上の識別子</h3>
 <p>1 台目の玄関子機は従来どおり <code>accessory.name</code> / <code>username</code> / <code>port</code> をそのまま使うので、既に Home に追加済みのアクセサリは影響を受けません。

@@ -64,7 +64,7 @@ async function getState({ cfg, accessory, accessories }) {
   // One entry per HomeKit camera (first door station + extra cameras).
   const list = accessories && accessories.length ? accessories : (accessory ? [{ key: 'door0', accessory }] : []);
   const cams = [];
-  for (const { key, accessory: acc } of list) {
+  for (const { key, accessory: acc, missing } of list) {
     let setupUri = '';
     let setupQrSvg = '';
     if (acc && acc._accessoryInfo) {
@@ -77,7 +77,10 @@ async function getState({ cfg, accessory, accessories }) {
         } catch (_) {}
       }
     }
-    cams.push({ key, name: acc?.displayName || key, hkConnected: isHkRegistered(acc), setupUri, setupQrSvg });
+    cams.push({
+      key, name: acc?.displayName || key, hkConnected: isHkRegistered(acc), setupUri, setupQrSvg,
+      missing: !!missing, removable: !!missing && key !== 'door0',
+    });
   }
   const main = cams.find(c => c.key === 'door0') || cams[0] || {};
 
@@ -337,6 +340,16 @@ function startWebUi(opts) {
       }
       if (req.method === 'POST' && url.pathname === '/api/pair') {
         return handlePair({ req, res, cfg, logger, onPaired: opts.onPaired });
+      }
+
+      if (req.method === 'POST' && url.pathname === '/api/devices/remove') {
+        return readJsonBody(req, (err, body) => {
+          if (err || !body || typeof body.key !== 'string') return sendJson(res, 400, { error: 'invalid request' });
+          if (!opts.onRemoveDevice) return sendJson(res, 503, { error: 'ペアリング後に利用できます' });
+          Promise.resolve(opts.onRemoveDevice(body.key))
+            .then(() => sendJson(res, 200, { ok: true }))
+            .catch(e => sendJson(res, 400, { error: e.message || String(e) }));
+        });
       }
 
       if (req.method === 'POST' && (url.pathname === '/api/nas' || url.pathname === '/api/nas/sync')) {

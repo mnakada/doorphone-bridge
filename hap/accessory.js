@@ -27,6 +27,8 @@ const webUiState = { accessory: null, accessories: [], records: null, nas: null 
 // Set by bootAccessory() once the creds refresher exists; the Web UI calls it
 // so a base-side unpair is detected as soon as someone opens the page.
 let checkRegistration = null;
+// Set by bootAccessory(): drops a device the base no longer reports.
+let removeDevice = null;
 
 // Cleanup steps registered by bootAccessory(); run before any exit.
 const shutdownHooks = [];
@@ -61,6 +63,10 @@ if (cfg.web.enabled) {
     logger: (...a) => console.log('[web]', ...a),
     onPaired: restartAfterPairing,
     onStateQuery: () => checkRegistration?.(),
+    onRemoveDevice: (key) => {
+      if (!removeDevice) return Promise.reject(new Error('ペアリング後に利用できます'));
+      return removeDevice(key);
+    },
   });
 }
 
@@ -93,7 +99,8 @@ if (fs.existsSync(cfg.doorphone.unitInfoPath) &&
   refresher.on('log', msg => console.log('[creds]', msg));
   refresher.on('error', e => console.error('[creds] error:', e.message || e));
   refresher.on('revoked', () => {
-    // Base station no longer answers — move the paired cert aside so the Web
+    // The base replied NOT_REGISTERED (unpaired on the base; mere silence
+    // does not get here — see CredsRefresher._onStale). Move the cert aside so the Web
     // UI drops back to "unpaired" and the user can re-pair without hand-
     // editing /etc/doorphone-bridge. kvs_creds.json goes too: it's useless once
     // the cert is dead, and leaving it makes the next boot try (and fail)
@@ -247,6 +254,15 @@ function hapName(s) {
     .replace(/\s+/g, ' ');
 }
 
+function refreshAccessoryList() {
+  webUiState.accessories = [...cameras.values()].map(c => ({
+    key: c.dev.key,
+    accessory: c.accessory,
+    // Not in the last GetState: powered off, out of range or unregistered.
+    missing: !!seenOnBase && !seenOnBase.has(c.dev.key),
+  }));
+}
+
 function publishCamera(dev) {
   if (cameras.has(dev.key)) return;
   const id = hapIdentity(dev);
@@ -289,7 +305,7 @@ function publishCamera(dev) {
   accessory.on('unpaired', () => { console.log(`[hap ${dev.key}] client unpaired`); notifyStateChanged('hap-unpaired'); });
 
   cameras.set(dev.key, { dev, source, accessory });
-  webUiState.accessories = [...cameras.values()].map(c => ({ key: c.dev.key, accessory: c.accessory }));
+  refreshAccessoryList();
   if (dev.key === 'door0') webUiState.accessory = accessory;
   shutdownHooks.push(() => source.stop());
   shutdownHooks.push(() => accessory.unpublish());
@@ -324,25 +340,65 @@ function devicesFromState(state) {
   return out;
 }
 
-async function discoverDevices() {
-  const state = await records.unitState();
-  const list = devicesFromState(state);
-  console.log('[devices] on base:', list.map(d => `${d.key}=${d.name}`).join(', '));
+// A powered-off camera comes back from GetState as an empty slot ({}), the
+// same as an unregistered one. So a device that disappears is kept (cache and
+// HomeKit accessory) and only flagged as missing; the user removes it from
+// the Web UI if it is really gone. Keys GetState reported last time:
+let seenOnBase = null; // Set<string>, null until the first discovery
+
+function saveDevices() {
+  const list = [...cameras.values()].map(c => c.dev);
   try { fs.writeFileSync(devicesPath, JSON.stringify(list, null, 2)); } catch (e) {
     console.error('[devices] cache write failed:', e.message || e);
   }
-  for (const dev of list) publishCamera(dev);
-  for (const key of cameras.keys()) {
-    if (!list.some(d => d.key === key)) console.log(`[devices] ${key} is no longer on the base (dropped at next restart)`);
-  }
 }
 
+async function discoverDevices() {
+  const state = await records.unitState();
+  const found = devicesFromState(state);
+  const prev = seenOnBase;
+  seenOnBase = new Set(found.map(d => d.key));
+  console.log('[devices] on base:', found.map(d => `${d.key}=${d.name}`).join(', '));
+  for (const dev of found) publishCamera(dev); // no-op for ones already up
+  for (const key of cameras.keys()) {
+    if (!seenOnBase.has(key) && (!prev || prev.has(key))) {
+      console.log(`[devices] ${key} not reported by the base (powered off or unregistered) — kept`);
+    }
+  }
+  saveDevices();
+  refreshAccessoryList();
+  notifyStateChanged('devices');
+}
+
+// Drop a device the base no longer reports (Web UI). Deletes its HomeKit
+// pairing data too; the user removes the accessory from the Home app.
+removeDevice = async (key) => {
+  const c = cameras.get(key);
+  if (!c) throw new Error('指定の機器がありません');
+  if (key === 'door0') throw new Error('玄関子機1 は削除できません');
+  if (!seenOnBase) throw new Error('親機の機器一覧をまだ取得できていません');
+  if (seenOnBase.has(key)) throw new Error('親機に登録されている機器は削除できません');
+  cameras.delete(key);
+  try { c.source.stop(); } catch (_) {}
+  try { await c.accessory.destroy(); } catch (e) { console.error(`[hap ${key}] destroy:`, e.message || e); }
+  try { fs.unlinkSync(path.join(path.dirname(cfg.storage.sdpPath), `snapshot-${key}.jpg`)); } catch (_) {}
+  saveDevices();
+  refreshAccessoryList();
+  console.log(`[devices] ${key} removed`);
+  notifyStateChanged('device-removed');
+};
+
 for (const dev of loadDevices() || [DOOR0]) publishCamera(dev);
+// At boot, then hourly so a camera added (or powered back on) on the base
+// shows up without restarting the service.
+const DISCOVER_INTERVAL_MS = 60 * 60 * 1000;
 credsReady.then(function tryDiscover() {
-  discoverDevices().catch(e => {
-    console.error('[devices] discovery failed, retrying in 5 min:', e.message || e);
-    setTimeout(tryDiscover, 5 * 60 * 1000).unref?.();
-  });
+  discoverDevices().then(
+    () => setTimeout(tryDiscover, DISCOVER_INTERVAL_MS).unref?.(),
+    e => {
+      console.error('[devices] discovery failed, retrying in 5 min:', e.message || e);
+      setTimeout(tryDiscover, 5 * 60 * 1000).unref?.();
+    });
 });
 
 try {
